@@ -526,20 +526,25 @@ public class PipelineTools {
         return result("runs", items, "count", items.size(), "next", "get_pipeline_run");
     }
 
-    @McpTool(name = "wait_for_pipeline_run", description = "轮询等待编排执行进入终态（completed / failed / cancelled），"
-            + "最长阻塞 maxWaitSeconds（默认 30，上限 110）。没到终态就返回当前各子任务状态，继续调用即可。"
-            + "编排通常比单个任务久得多，别把预算估小。",
+    @McpTool(name = "wait_for_pipeline_run", description = "看一次编排执行到哪了，最多阻塞 maxWaitSeconds（默认 20，上限 60）。"
+            + "到终态返回 finished=true 与各子任务状态；没到终态就返回 finished=false 与"
+            + "message「编排正在正常执行中」外加 taskSummary（各状态计数）。"
+            + "**没到终态别连续调用我**：编排通常比单任务久得多，循环等待只会刷满上下文。"
+            + "这一轮只用来确认它确实起来了；之后回头 get_pipeline_run 看当前状态、"
+            + "或用 list_tasks / wait_for_task 看具体子任务。"
+            + "默认与上限同 wait_for_task：够确认编排确实起来了，再久没必要占着这一轮。",
             annotations = @McpTool.McpAnnotations(readOnlyHint = true, destructiveHint = false,
-                    idempotentHint = true, title = "等待编排执行结束"))
+                    idempotentHint = true, title = "查看编排执行进展"))
     public Map<String, Object> waitForPipelineRun(
             @McpToolParam(description = "执行记录 id") Long runId,
-            @McpToolParam(required = false, description = "最多等待秒数，默认 30，上限 110") Integer maxWaitSeconds) {
+            @McpToolParam(required = false, description = "最多等待秒数，默认 20，上限 60") Integer maxWaitSeconds) {
 
         PipelineRun run = pipelineRunMapper.selectById(runId);
         if (run == null) {
             return error("RUN_NOT_FOUND", "编排执行记录不存在: " + runId);
         }
-        int budget = maxWaitSeconds == null || maxWaitSeconds <= 0 ? 30 : Math.min(maxWaitSeconds, 110);
+        int budget = maxWaitSeconds == null || maxWaitSeconds <= 0
+                ? TaskTools.DEFAULT_WAIT_SECONDS : Math.min(maxWaitSeconds, TaskTools.MAX_WAIT_SECONDS);
         long deadline = System.currentTimeMillis() + budget * 1000L;
         while (!TERMINAL_RUN.contains(nz(run.getStatus())) && System.currentTimeMillis() < deadline) {
             try {
@@ -554,9 +559,16 @@ public class PipelineTools {
             }
         }
         Map<String, Object> out = getPipelineRun(runId);
-        out.put("finished", TERMINAL_RUN.contains(nz(run.getStatus())));
+        boolean finished = TERMINAL_RUN.contains(nz(run.getStatus()));
+        out.put("finished", finished);
         out.put("waitedSeconds", budget - (int) Math.max(0, (deadline - System.currentTimeMillis()) / 1000));
-        out.put("next", Boolean.TRUE.equals(out.get("finished")) ? "get_task_result" : "wait_for_pipeline_run");
+        if (finished) {
+            out.put("next", "get_task_result");
+            return out;
+        }
+        out.put("message", "编排正在正常执行中，本轮 " + budget + " 秒到点就先返回；不需要连续调用等它结束");
+        out.put("next", "交付当前结论；稍后复查用 get_pipeline_run");
+        out.put("note", "子任务状态计数见 taskSummary；要判断有没有卡住，看对应步骤的 get_step_log");
         return out;
     }
 

@@ -25,6 +25,7 @@ import org.springaicommunity.mcp.annotation.McpTool;
 import org.springaicommunity.mcp.annotation.McpToolParam;
 import org.springframework.stereotype.Component;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -47,6 +48,11 @@ public class TaskTools {
     private static final Set<String> KNOWN_TASK_STATUS = Set.of(
             "pending", "running", "completed", "completed_with_errors", "failed", "cancelled");
     private static final int DEFAULT_LOG_CHARS = 8000;
+    /** 一轮最多等多久。语义上 wait 类工具只负责「确认任务起来了 + 顺手接住一个短任务」，
+     *  跑完没跑完不是它的职责，所以这个值只按任务常见耗时量级定，不去算调用方超时的算术。
+     *  PipelineTools 的 wait_for_pipeline_run 共用这两个值 */
+    static final int DEFAULT_WAIT_SECONDS = 20;
+    static final int MAX_WAIT_SECONDS = 60;
 
     private final TaskService taskService;
     private final TaskMapper taskMapper;
@@ -119,7 +125,8 @@ public class TaskTools {
     }
 
     @McpTool(name = "run_test", description = "创建并立即执行一个测试任务（等价于先 POST /tasks 再 POST /tasks/{id}/execute）。"
-            + "返回 taskId，执行是异步的，用 wait_for_task 等待、get_task_result 取结果。"
+            + "返回 taskId，执行是异步的：用 wait_for_task 看它起来了没（一轮最多 60 秒，没结束就说明在正常跑，"
+            + "不必连续等）、get_task_result 取结果。"
             + "参数必须先经 get_script_contract 获取：sharedParams 是所有步骤共享的参数，stepParams 按步骤名覆盖同名共享参数。"
             + "共享参数和步骤参数都受契约校验：required=true 且生效取值仍为空时返回 PARAM_REQUIRED，"
             + "取值不在 options 内返回 PARAM_NOT_IN_OPTIONS，"
@@ -203,16 +210,24 @@ public class TaskTools {
                 "serverIds", serverIds, "status", "running", "next", "wait_for_task");
     }
 
-    @McpTool(name = "wait_for_task", description = "轮询等待任务进入终态，最长阻塞 maxWaitSeconds（默认 30，上限 110）。"
-            + "未到终态时返回 status=running 与已完成的步骤概览，继续调用即可。",
+    @McpTool(name = "wait_for_task", description = "看任务跑到哪一步了，最多阻塞 maxWaitSeconds（默认 20，上限 60）。"
+            + "到终态返回 finished=true 与结果概览；还没到就返回 finished=false、status=running，"
+            + "外加 message「任务正在正常执行中」与 progress（几步完成、当前在跑哪个步骤）。"
+            + "**没到终态时不要连续调用我来等结束**：真机测试动辄几十分钟到几小时，"
+            + "循环等待只会把上下文刷满、什么也等不到。这一轮的用处是确认任务确实起来了、没在参数或连接上立刻死掉，"
+            + "以及接住几分钟内能跑完的小任务；之后该交付就交付，回头用 list_tasks 找回 taskId、"
+            + "用 get_task_result 看当前状态、用 get_step_log 看日志有没有新增（判断是否卡住靠这个，不靠反复 wait）。"
+            + "默认 20 秒、上限 60 秒按任务常见耗时量级定的：够确认任务起来了、够接住一个几分钟内的小任务，"
+            + "再久就没必要占着这一轮了。",
             annotations = @McpTool.McpAnnotations(readOnlyHint = true, destructiveHint = false,
                     idempotentHint = true,
-                    title = "等待任务结束"))
+                    title = "查看任务进展"))
     public Map<String, Object> waitForTask(
             @McpToolParam(description = "任务 id") Long taskId,
-            @McpToolParam(required = false, description = "最多等待秒数，默认 30，上限 110") Integer maxWaitSeconds) {
+            @McpToolParam(required = false, description = "最多等待秒数，默认 20，上限 60") Integer maxWaitSeconds) {
 
-        int budget = maxWaitSeconds == null || maxWaitSeconds <= 0 ? 30 : Math.min(maxWaitSeconds, 110);
+        int budget = maxWaitSeconds == null || maxWaitSeconds <= 0
+                ? DEFAULT_WAIT_SECONDS : Math.min(maxWaitSeconds, MAX_WAIT_SECONDS);
         long deadline = System.currentTimeMillis() + budget * 1000L;
 
         Task task = loadTask(taskId);
@@ -236,8 +251,55 @@ public class TaskTools {
         Map<String, Object> out = summarize(task);
         out.put("finished", finished);
         out.put("waitedSeconds", budget - (int) Math.max(0, (deadline - System.currentTimeMillis()) / 1000));
-        out.put("next", finished ? "get_task_result" : "wait_for_task");
+        if (finished) {
+            out.put("next", "get_task_result");
+            return out;
+        }
+
+        // 没到终态：把「在正常跑，别再等我」说清楚，别让智能体把自己循环掉
+        out.put("message", "任务正在正常执行中（" + elapsedText(task) + "），本轮 " + budget
+                + " 秒到点就先返回；不需要连续调用 wait_for_task 等它结束");
+        out.put("progress", describeProgress(out.get("steps")));
+        out.put("next", "交付当前结论；稍后复查用 get_task_result，找回任务用 list_tasks");
+        out.put("note", "怀疑卡住时用 get_step_log 看日志有没有新增，比再等一轮有用");
         return out;
+    }
+
+    private static String elapsedText(Task task) {
+        LocalDateTime started = task.getStartedAt();
+        if (started == null) {
+            return "尚未开始，状态 " + nz(task.getStatus());
+        }
+        long seconds = java.time.Duration.between(started, LocalDateTime.now()).toSeconds();
+        if (seconds < 60) {
+            return "已跑 " + seconds + " 秒";
+        }
+        long minutes = seconds / 60;
+        return minutes < 60 ? "已跑 " + minutes + " 分钟" : "已跑 " + (minutes / 60) + " 小时 " + (minutes % 60) + " 分钟";
+    }
+
+    /** 从 summarize 已经算好的步骤概览里压一句人话出来，省得智能体自己数 */
+    @SuppressWarnings("unchecked")
+    private static String describeProgress(Object stepsNode) {
+        if (!(stepsNode instanceof List)) {
+            return null;
+        }
+        List<Map<String, Object>> steps = (List<Map<String, Object>>) stepsNode;
+        int done = 0;
+        List<String> active = new ArrayList<>();
+        for (Map<String, Object> s : steps) {
+            String st = String.valueOf(s.get("status"));
+            if ("success".equals(st) || "failed".equals(st) || "skipped".equals(st) || "cancelled".equals(st)) {
+                done++;
+            } else if ("running".equals(st)) {
+                active.add(s.get("displayName") + "@" + s.get("serverName"));
+            }
+        }
+        StringBuilder sb = new StringBuilder("步骤 ").append(done).append('/').append(steps.size()).append(" 已结束");
+        if (!active.isEmpty()) {
+            sb.append("，正在跑 ").append(String.join("、", active));
+        }
+        return sb.toString();
     }
 
     @McpTool(name = "get_task_result", description = "取任务的结构化结果：每个步骤的状态、退出码、失败归因"

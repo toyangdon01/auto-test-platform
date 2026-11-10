@@ -77,9 +77,12 @@ spring:
         request-timeout: 120s
         instructions: >-
           自动化测试平台工具集。典型流程：list_scripts 选包 -> get_script_contract
-          读参数契约 -> list_servers 选机 -> run_test 提交 -> wait_for_task 等待 ->
+          读参数契约 -> list_servers 选机 -> run_test 提交 -> wait_for_task 看进展 ->
           get_task_result 取步骤状态 -> get_test_results 取量出来的指标（parsedData/产物）->
           需要时 get_step_log 看日志。
+          wait_for_task 与 wait_for_pipeline_run 一轮最多 60 秒：没到终态就返回「正在正常执行中」，
+          这时把结论交付出去即可，别连续调用来等结束（真机测试按小时计），
+          回头用 list_tasks 找回任务、get_step_log 判断有没有卡住。
           失败结果带 reason_code 与 is_retryable，据此决定重试还是改参数。
           找回历史任务用 list_tasks（可按 scriptId/serverId/status 过滤），不用别人递 taskId；
           list_servers 已带 osVersion/cpuArch/cpuCores/memorySize，按系统或架构选机不用再逐台 get_server。
