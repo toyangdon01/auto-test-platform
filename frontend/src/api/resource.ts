@@ -37,6 +37,23 @@ export interface UpdateResourceRequest {
   uploadOrder?: number
 }
 
+export interface FtpImportRequest {
+  url: string
+  username?: string
+  password?: string
+  fileType?: string
+  category?: string
+  description?: string
+}
+
+export interface FtpImportResult {
+  resource: ResourceFile
+  reused: boolean
+  downloadedBytes: number
+  elapsedMs: number
+  source: string
+}
+
 export const resourceApi = {
   // 上传资源文件
   upload(file: File, fileType?: string, category?: string, description?: string) {
@@ -49,6 +66,13 @@ export const resourceApi = {
     return request.post<ResourceFile>('/resources/upload', formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
       timeout: 300000 // 5分钟超时（支持大文件）
+    })
+  },
+
+  // 从 FTP 服务器取文件入库（平台侧下载，GB 级按分钟计）
+  importFromFtp(data: FtpImportRequest) {
+    return request.post<FtpImportResult>('/resources/from-ftp', data, {
+      timeout: 1800000 // 30分钟超时，上限与浏览器上传同为 20GB
     })
   },
 

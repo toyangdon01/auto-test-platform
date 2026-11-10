@@ -1,7 +1,10 @@
 package com.autotest.controller;
 
 import com.autotest.common.ApiResponse;
+import com.autotest.dto.FtpImportRequest;
+import com.autotest.dto.FtpImportResult;
 import com.autotest.entity.ResourceFile;
+import com.autotest.service.FtpFileService;
 import com.autotest.service.ResourceFileService;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import io.swagger.v3.oas.annotations.Operation;
@@ -51,6 +54,24 @@ public class ResourceFileController {
 
         ResourceFile resourceFile = resourceFileService.upload(file, fileType, category, description);
         return ApiResponse.success(resourceFile);
+    }
+
+    @Operation(summary = "从 FTP 服务器导入资源文件",
+            description = "平台侧直接从 ftp:// 地址取文件入资源库，同步返回，GB 级文件按分钟计")
+    @PostMapping("/from-ftp")
+    public ApiResponse<FtpImportResult> importFromFtp(@RequestBody FtpImportRequest request) {
+        try {
+            FtpImportResult result = resourceFileService.importFromFtp(request);
+            String name = result.getResource().getName();
+            return result.isReused()
+                    ? ApiResponse.success("库里已有同 MD5 的文件，直接复用：" + name, result)
+                    : ApiResponse.success("导入成功：" + name, result);
+        } catch (IllegalArgumentException e) {
+            return ApiResponse.error(e.getMessage());
+        } catch (Exception e) {
+            log.error("FTP 导入资源失败: url={}", FtpFileService.redact(request == null ? null : request.getUrl()), e);
+            return ApiResponse.error("FTP 导入失败：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+        }
     }
 
     @Operation(summary = "分页查询资源文件")

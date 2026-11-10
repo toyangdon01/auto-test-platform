@@ -367,6 +367,15 @@ curl -X POST "http://host:8080/api/v1/resources/upload" \
   -F "category=package"
 ```
 
+文件已经放在某台 FTP 服务器上时，不必先下到本机再传，让平台直接去取：
+```bash
+curl -X POST "http://host:8080/api/v1/resources/from-ftp" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"ftp://user:pass@ftp-host/data/ftp_share/pkg.tar.xz","category":"compiler","description":"..."}'
+```
+同步返回，按 MD5 去重（库里已有同 MD5 时 `reused=true` 并直接复用既有记录）。
+路径可以用中文，也可以用 `%XX` 转义；绝对路径被服务器拒绝时会自动按登录目录再试一次。
+
 **步骤 2：在 autotest.yaml 中声明资源配置**
 ```yaml
 name: my_test
@@ -731,6 +740,7 @@ else:
 | `/tasks/{id}/cancel` | POST | 取消任务 |
 | `/results` | GET | 获取结果列表 |
 | `/resources/upload` | POST | 上传资源文件 |
+| `/resources/from-ftp` | POST | 从 FTP 服务器取文件入资源库 |
 
 ### 10.5 错误处理
 

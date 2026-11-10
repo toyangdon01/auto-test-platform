@@ -1,8 +1,12 @@
 package com.autotest.service.impl;
 
+import com.autotest.dto.FtpImportRequest;
+import com.autotest.dto.FtpImportResult;
 import com.autotest.entity.ResourceFile;
 import com.autotest.mapper.ResourceFileMapper;
+import com.autotest.service.FtpFileService;
 import com.autotest.service.ResourceFileService;
+import com.autotest.util.FileTypeUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import lombok.RequiredArgsConstructor;
@@ -14,9 +18,11 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.UUID;
@@ -30,6 +36,7 @@ import java.util.UUID;
 public class ResourceFileServiceImpl implements ResourceFileService {
 
     private final ResourceFileMapper resourceFileMapper;
+    private final FtpFileService ftpFileService;
 
     @Value("${autotest.storage.resources-path}")
     private String storageBasePath;
@@ -45,38 +52,98 @@ public class ResourceFileServiceImpl implements ResourceFileService {
             throw new RuntimeException("文件已存在：" + existing.getName() + "（MD5: " + checksum + "）");
         }
 
-        // 生成存储路径
         String originalFilename = file.getOriginalFilename();
-        String datePath = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy/MM/dd"));
-        String storageName = UUID.randomUUID().toString() + "_" + originalFilename;
-        String storagePath = datePath + "/" + storageName;
-
-        // 创建目录
-        Path fullPath = Paths.get(storageBasePath, datePath);
-        Files.createDirectories(fullPath);
-
-        // 保存文件
-        Path filePath = fullPath.resolve(storageName);
+        Path filePath = resolveStoragePath(originalFilename);
+        Files.createDirectories(filePath.getParent());
         file.transferTo(filePath.toFile());
 
-        // 创建实体
+        return insertRecord(originalFilename, relativize(filePath), file.getSize(),
+                fileType, category, checksum, description, "system");
+    }
+
+    @Override
+    public FtpImportResult importFromFtp(FtpImportRequest request) throws IOException {
+        FtpFileService.Target target = ftpFileService.parse(
+                request.getUrl(), request.getUsername(), request.getPassword());
+        long startedAt = System.currentTimeMillis();
+
+        // 先落到存储目录里的临时名，算完 MD5 确认要入库了才挪进正式路径：
+        // 半途失败（断连、截断、磁盘满）留下的是 .part，不会污染正式文件
+        Path tmpDir = Paths.get(storageBasePath, ".ftp-tmp");
+        Files.createDirectories(tmpDir);
+        Path part = tmpDir.resolve(UUID.randomUUID() + "_" + target.fileName() + ".part");
+
+        FtpImportResult result = new FtpImportResult();
+        result.setSource("ftp://" + target.host() + ":" + target.port() + target.path());
+        try {
+            long size = ftpFileService.download(target, part);
+            String checksum;
+            try (InputStream in = Files.newInputStream(part)) {
+                checksum = DigestUtils.md5DigestAsHex(in);
+            }
+
+            ResourceFile existing = resourceFileMapper.findByChecksum(checksum);
+            if (existing != null) {
+                log.info("FTP 导入命中已有资源: {} -> id={}, md5={}", target.path(), existing.getId(), checksum);
+                result.setResource(existing);
+                result.setReused(true);
+                result.setDownloadedBytes(size);
+                result.setElapsedMs(System.currentTimeMillis() - startedAt);
+                return result;
+            }
+
+            Path stored = resolveStoragePath(target.fileName());
+            Files.createDirectories(stored.getParent());
+            Files.move(part, stored, StandardCopyOption.REPLACE_EXISTING);
+            // move 成功后再标空，免得 finally 把已经入库的文件删掉
+            part = null;
+
+            ResourceFile rf = insertRecord(target.fileName(), relativize(stored), size,
+                    FileTypeUtil.normalize(request.getFileType(), target.fileName()),
+                    request.getCategory(), checksum, request.getDescription(), "ftp");
+            result.setResource(rf);
+            result.setReused(false);
+            result.setDownloadedBytes(size);
+            result.setElapsedMs(System.currentTimeMillis() - startedAt);
+            log.info("FTP 导入资源成功: id={}, name={}, size={}, 耗时 {} ms",
+                    rf.getId(), rf.getName(), size, result.getElapsedMs());
+            return result;
+        } finally {
+            if (part != null) {
+                Files.deleteIfExists(part);
+            }
+        }
+    }
+
+    /** yyyy/MM/dd/UUID_原名，与浏览器上传同一路径口径 */
+    private Path resolveStoragePath(String name) {
+        String datePath = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy/MM/dd"));
+        String storageName = UUID.randomUUID().toString() + "_" + name;
+        return Paths.get(storageBasePath, datePath, storageName);
+    }
+
+    private String relativize(Path stored) {
+        return Paths.get(storageBasePath).toAbsolutePath().normalize()
+                .relativize(stored.toAbsolutePath().normalize()).toString().replace("\\", "/");
+    }
+
+    /** fileType 由调用方定：浏览器上传沿用界面选的值，FTP 导入按扩展名推断 */
+    private ResourceFile insertRecord(String name, String storagePath, long size, String fileType,
+                                      String category, String checksum, String description, String createdBy) {
         ResourceFile resourceFile = new ResourceFile();
-        resourceFile.setName(originalFilename);
+        resourceFile.setName(name);
         resourceFile.setStoragePath(storagePath);
-        resourceFile.setFileSize(file.getSize());
+        resourceFile.setFileSize(size);
         resourceFile.setFileType(fileType);
         resourceFile.setCategory(category);
         resourceFile.setChecksum(checksum);
         resourceFile.setDescription(description);
-        resourceFile.setCreatedBy("system"); // TODO: 从上下文获取当前用户
+        resourceFile.setCreatedBy(createdBy); // TODO: 从上下文获取当前用户
         resourceFile.setCreatedAt(LocalDateTime.now());
         resourceFile.setUpdatedAt(LocalDateTime.now());
-
         resourceFileMapper.insert(resourceFile);
-
-        log.info("上传资源文件成功: id={}, name={}, size={}, checksum={}",
-                resourceFile.getId(), resourceFile.getName(), resourceFile.getFileSize(), checksum);
-
+        log.info("登记资源文件: id={}, name={}, size={}, checksum={}, createdBy={}",
+                resourceFile.getId(), name, size, checksum, createdBy);
         return resourceFile;
     }
 

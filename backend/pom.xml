@@ -23,6 +23,7 @@
         <mybatis-plus.version>3.5.18</mybatis-plus.version>
         <hutool.version>5.8.26</hutool.version>
         <jsch.version>0.2.18</jsch.version>
+        <commons-net.version>3.10.0</commons-net.version>
         <oshi.version>6.4.10</oshi.version>
 
     </properties>
@@ -97,6 +98,13 @@
             <groupId>com.github.mwiede</groupId>
             <artifactId>jsch</artifactId>
             <version>${jsch.version}</version>
+        </dependency>
+        
+        <!-- FTP Client（资源库从 FTP 取文件） -->
+        <dependency>
+            <groupId>commons-net</groupId>
+            <artifactId>commons-net</artifactId>
+            <version>${commons-net.version}</version>
         </dependency>
         
         <!-- System Info -->
