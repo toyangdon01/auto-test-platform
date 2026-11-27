@@ -122,7 +122,7 @@ public final class PackageSchema {
     public static Map<String, String> parameterDocs() {
         Map<String, String> docs = new LinkedHashMap<>();
         docs.put("name", "参数名，脚本里用 $NAME 取；同一作用域内必须唯一");
-        docs.put("type", "string/number/boolean/select 等，只影响界面渲染");
+        docs.put("type", "string/number/boolean，只影响界面渲染（boolean 且未声明 options 时渲染成开关）；下拉框由 options 决定，与 type 无关");
         docs.put("default", "参数默认值（规范键）：界面预填，提交任务没带这个键时注入环境变量（显式传的空串优先）");
         docs.put("defaultValue", "历史别名的默认值，与 default 同义；两者都写时以 default 为准");
         docs.put("description", "说明");
@@ -241,7 +241,7 @@ public final class PackageSchema {
                     required: true
                     description: 提交任务没带 THREADS 时注入 THREADS=4
                   - name: MODE
-                    type: select
+                    type: string
                     options:
                       - label: 快速
                         value: fast
