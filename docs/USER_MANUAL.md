@@ -370,7 +370,8 @@ resultRules:
 | string | 字符串 | "hello" |
 | number | 数字 | 100 |
 | boolean | 布尔值 | true / false |
-| select | 下拉选择 | ["option1", "option2"] |
+
+> 下拉框不是靠 `type` 选出来的：声明了 `options` 白名单就渲染成下拉框，与 `type` 无关。
 
 ### 3.4 步骤配置
 
